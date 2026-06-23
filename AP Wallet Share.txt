@@ -1,0 +1,217 @@
+%sql
+SELECT count(*)
+FROM dev.sandbox.RO_Hack_UAE_customer_attributes
+WHERE core_segment = 'Active'
+  AND segment = 'VIP'
+%sql
+-- Active VIP customers: category-level spend & qty change (recent 6m vs prior 6m)
+-- Split by: product category, nationality, region, emirates
+WITH active_vip AS (
+  SELECT customer_id, nationality_final
+  FROM dev.sandbox.RO_Hack_UAE_customer_attributes
+  WHERE core_segment = 'Active'
+    AND segment = 'VIP'
+),
+txn_with_dims AS (
+  SELECT
+    t.customer_id,
+    av.nationality_final,
+    sm.region_name,
+    sm.emirates,
+    mm.category_name AS category,
+    mm.department_name,
+    t.amount,
+    t.quantity,
+    t.transaction_date,
+    CASE
+      WHEN t.transaction_date >= add_months(current_date(), -6) THEN 'Recent_6M'
+      WHEN t.transaction_date >= add_months(current_date(), -12)
+       AND t.transaction_date < add_months(current_date(), -6) THEN 'Prior_6M'
+    END AS period
+  FROM gold.transaction.uae_pos_transactions t
+  INNER JOIN active_vip av ON t.customer_id = av.customer_id
+  INNER JOIN gold.store.store_master sm ON t.store_id = sm.store_id
+    AND sm.sub_segment IN ('HYPERMARKET', 'EXPRESS STORE', 'SUPERMARKET', 'MINI MARKET')
+  INNER JOIN gold.material.material_master mm ON t.product_id = mm.material_id
+    AND mm.department_id BETWEEN 1 AND 12
+  WHERE t.transaction_date >= add_months(current_date(), -12)
+),
+agg AS (
+  SELECT
+    category,
+    department_name,
+    nationality_final,
+    region_name,
+    emirates,
+    SUM(CASE WHEN period = 'Recent_6M' THEN amount ELSE 0 END) AS recent_6m_spend,
+    SUM(CASE WHEN period = 'Prior_6M' THEN amount ELSE 0 END) AS prior_6m_spend,
+    SUM(CASE WHEN period = 'Recent_6M' THEN quantity ELSE 0 END) AS recent_6m_qty,
+    SUM(CASE WHEN period = 'Prior_6M' THEN quantity ELSE 0 END) AS prior_6m_qty,
+    COUNT(DISTINCT CASE WHEN period = 'Recent_6M' THEN t.customer_id END) AS recent_6m_customers,
+    COUNT(DISTINCT CASE WHEN period = 'Prior_6M' THEN t.customer_id END) AS prior_6m_customers
+  FROM txn_with_dims t
+  WHERE period IS NOT NULL
+  GROUP BY category, department_name, nationality_final, region_name, emirates
+)
+SELECT
+  category,
+  department_name,
+  nationality_final,
+  region_name,
+  emirates,
+  recent_6m_spend,
+  prior_6m_spend,
+  ROUND(recent_6m_spend - prior_6m_spend, 2) AS spend_change,
+  ROUND(CASE WHEN prior_6m_spend > 0 THEN ((recent_6m_spend - prior_6m_spend) / prior_6m_spend) * 100 END, 2) AS spend_change_pct,
+  recent_6m_qty,
+  prior_6m_qty,
+  ROUND(recent_6m_qty - prior_6m_qty, 2) AS qty_change,
+  ROUND(CASE WHEN prior_6m_qty > 0 THEN ((recent_6m_qty - prior_6m_qty) / prior_6m_qty) * 100 END, 2) AS qty_change_pct,
+  recent_6m_customers,
+  prior_6m_customers
+FROM agg
+WHERE prior_6m_spend > 0
+ORDER BY spend_change ASC
+
+import pandas as pd
+import numpy as np
+
+# Use the result from the previous SQL cell
+df = _sqldf.toPandas()
+
+print(f"Total rows: {len(df)}")
+print(f"Unique categories: {df['category'].nunique()}")
+print(f"Unique nationalities: {df['nationality_final'].nunique()}")
+print(f"Unique regions: {df['region_name'].nunique()}")
+print(f"Unique emirates: {df['emirates'].nunique()}")
+print(f"\n{'='*80}")
+print("SUMMARY RCA: SPEND & QUANTITY DECLINE ANALYSIS - ACTIVE VIP CUSTOMERS")
+print(f"{'='*80}")
+
+# --- 1. Overall Summary ---
+print(f"\n{'─'*40}")
+print("1. OVERALL SUMMARY (All Active VIP)")
+print(f"{'─'*40}")
+total_recent = df['recent_6m_spend'].sum()
+total_prior = df['prior_6m_spend'].sum()
+total_change = total_recent - total_prior
+total_change_pct = (total_change / total_prior) * 100
+print(f"  Prior 6M Total Spend:  {total_prior:,.0f}")
+print(f"  Recent 6M Total Spend: {total_recent:,.0f}")
+print(f"  Spend Change:          {total_change:,.0f} ({total_change_pct:.2f}%)")
+
+total_recent_qty = df['recent_6m_qty'].sum()
+total_prior_qty = df['prior_6m_qty'].sum()
+total_qty_change = total_recent_qty - total_prior_qty
+total_qty_change_pct = (total_qty_change / total_prior_qty) * 100
+print(f"  Prior 6M Total Qty:    {total_prior_qty:,.0f}")
+print(f"  Recent 6M Total Qty:   {total_recent_qty:,.0f}")
+print(f"  Qty Change:            {total_qty_change:,.0f} ({total_qty_change_pct:.2f}%)")
+
+# --- 2. By Category (Top 20 declining) ---
+print(f"\n{'─'*40}")
+print("2. TOP 20 DECLINING CATEGORIES (by absolute spend change)")
+print(f"{'─'*40}")
+cat_agg = df.groupby('category').agg(
+    recent_spend=('recent_6m_spend', 'sum'),
+    prior_spend=('prior_6m_spend', 'sum'),
+    recent_qty=('recent_6m_qty', 'sum'),
+    prior_qty=('prior_6m_qty', 'sum')
+).reset_index()
+cat_agg['spend_change'] = cat_agg['recent_spend'] - cat_agg['prior_spend']
+cat_agg['spend_change_pct'] = (cat_agg['spend_change'] / cat_agg['prior_spend']) * 100
+cat_agg['qty_change'] = cat_agg['recent_qty'] - cat_agg['prior_qty']
+cat_agg['qty_change_pct'] = (cat_agg['qty_change'] / cat_agg['prior_qty']) * 100
+cat_agg = cat_agg.sort_values('spend_change')
+
+display(cat_agg.head(20)[['category', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+
+# --- 3. By Nationality ---
+print(f"\n{'─'*40}")
+print("3. DECLINE BY NATIONALITY")
+print(f"{'─'*40}")
+nat_agg = df.groupby('nationality_final').agg(
+    recent_spend=('recent_6m_spend', 'sum'),
+    prior_spend=('prior_6m_spend', 'sum'),
+    recent_qty=('recent_6m_qty', 'sum'),
+    prior_qty=('prior_6m_qty', 'sum')
+).reset_index()
+nat_agg['spend_change'] = nat_agg['recent_spend'] - nat_agg['prior_spend']
+nat_agg['spend_change_pct'] = (nat_agg['spend_change'] / nat_agg['prior_spend']) * 100
+nat_agg['qty_change_pct'] = ((nat_agg['recent_qty'] - nat_agg['prior_qty']) / nat_agg['prior_qty']) * 100
+nat_agg = nat_agg.sort_values('spend_change')
+display(nat_agg[['nationality_final', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+
+# --- 4. By Region ---
+print(f"\n{'─'*40}")
+print("4. DECLINE BY REGION")
+print(f"{'─'*40}")
+reg_agg = df.groupby('region_name').agg(
+    recent_spend=('recent_6m_spend', 'sum'),
+    prior_spend=('prior_6m_spend', 'sum'),
+    recent_qty=('recent_6m_qty', 'sum'),
+    prior_qty=('prior_6m_qty', 'sum')
+).reset_index()
+reg_agg['spend_change'] = reg_agg['recent_spend'] - reg_agg['prior_spend']
+reg_agg['spend_change_pct'] = (reg_agg['spend_change'] / reg_agg['prior_spend']) * 100
+reg_agg['qty_change_pct'] = ((reg_agg['recent_qty'] - reg_agg['prior_qty']) / reg_agg['prior_qty']) * 100
+reg_agg = reg_agg.sort_values('spend_change')
+display(reg_agg[['region_name', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+
+# --- 5. By Emirates ---
+print(f"\n{'─'*40}")
+print("5. DECLINE BY EMIRATES")
+print(f"{'─'*40}")
+emir_agg = df.groupby('emirates').agg(
+    recent_spend=('recent_6m_spend', 'sum'),
+    prior_spend=('prior_6m_spend', 'sum'),
+    recent_qty=('recent_6m_qty', 'sum'),
+    prior_qty=('prior_6m_qty', 'sum')
+).reset_index()
+emir_agg['spend_change'] = emir_agg['recent_spend'] - emir_agg['prior_spend']
+emir_agg['spend_change_pct'] = (emir_agg['spend_change'] / emir_agg['prior_spend']) * 100
+emir_agg['qty_change_pct'] = ((emir_agg['recent_qty'] - emir_agg['prior_qty']) / emir_agg['prior_qty']) * 100
+emir_agg = emir_agg.sort_values('spend_change')
+display(emir_agg[['emirates', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+
+# --- 6. Cross-Dimensional: Category × Nationality (Top declining combos) ---
+print(f"\n{'─'*40}")
+print("6. TOP 15 DECLINING: CATEGORY × NATIONALITY")
+print(f"{'─'*40}")
+cat_nat = df.groupby(['category', 'nationality_final']).agg(
+    recent_spend=('recent_6m_spend', 'sum'),
+    prior_spend=('prior_6m_spend', 'sum'),
+    recent_qty=('recent_6m_qty', 'sum'),
+    prior_qty=('prior_6m_qty', 'sum')
+).reset_index()
+cat_nat['spend_change'] = cat_nat['recent_spend'] - cat_nat['prior_spend']
+cat_nat['spend_change_pct'] = (cat_nat['spend_change'] / cat_nat['prior_spend']) * 100
+cat_nat['qty_change_pct'] = ((cat_nat['recent_qty'] - cat_nat['prior_qty']) / cat_nat['prior_qty']) * 100
+cat_nat = cat_nat.sort_values('spend_change')
+display(cat_nat.head(15)[['category', 'nationality_final', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+
+# --- 7. Categories with BOTH spend and qty decline > 10% ---
+print(f"\n{'─'*40}")
+print("7. HIGH-RISK CATEGORIES (Spend decline > 10% AND Qty decline > 10%)")
+print(f"{'─'*40}")
+high_risk = cat_agg[(cat_agg['spend_change_pct'] < -10) & (cat_agg['qty_change_pct'] < -10)].sort_values('spend_change')
+print(f"  {len(high_risk)} categories with >10% decline in BOTH spend and quantity")
+display(high_risk[['category', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))
+# Top declining categories for INDIAN and ARABS
+for nat in ['INDIAN', 'ARABS']:
+    print(f"\n{'='*60}")
+    print(f"TOP 20 DECLINING CATEGORIES - {nat}")
+    print(f"{'='*60}")
+    nat_df = df[df['nationality_final'] == nat]
+    cat_nat_agg = nat_df.groupby('category').agg(
+        recent_spend=('recent_6m_spend', 'sum'),
+        prior_spend=('prior_6m_spend', 'sum'),
+        recent_qty=('recent_6m_qty', 'sum'),
+        prior_qty=('prior_6m_qty', 'sum')
+    ).reset_index()
+    cat_nat_agg['spend_change'] = cat_nat_agg['recent_spend'] - cat_nat_agg['prior_spend']
+    cat_nat_agg['spend_change_pct'] = (cat_nat_agg['spend_change'] / cat_nat_agg['prior_spend']) * 100
+    cat_nat_agg['qty_change'] = cat_nat_agg['recent_qty'] - cat_nat_agg['prior_qty']
+    cat_nat_agg['qty_change_pct'] = (cat_nat_agg['qty_change'] / cat_nat_agg['prior_qty']) * 100
+    cat_nat_agg = cat_nat_agg.sort_values('spend_change')
+    display(cat_nat_agg.head(20)[['category', 'prior_spend', 'recent_spend', 'spend_change', 'spend_change_pct', 'qty_change_pct']].round(2))

@@ -1,0 +1,179 @@
+%md
+🏆 Hackathon Winners!
+
+Proud to share that our team won the hackathon hosted by Databricks — competing against some brilliant teams and walking away with the top prize.
+
+The Problem We Solved:
+
+In retail, customers don't always churn dramatically. Often, they quietly reduce the variety of categories they shop from — a subtle signal that's easy to miss but incredibly valuable to catch early.
+
+Our Solution — Wallet Share Protection:
+
+We built an end-to-end ML pipeline that treats shrinking category diversity as a survival analysis problem. Instead of waiting for spend to drop, we detect the pattern of consolidation as it's forming — giving CRM teams a weeks-early warning to act.
+
+From raw transaction data to governed scoring table to business-ready risk segments — all built on Databricks Lakehouse, all automated, all production-ready in under 48 hours.
+
+What made this special:
+
+A real business problem with immediate commercial value
+Actionable output — not just predictions, but intervention-ready customer segments
+Full deployment: scheduled pipeline, interactive app, and live dashboard
+Huge thanks to [Your Manager's Name] for the support, guidance, and trust to let us run with this idea. And to the Databricks team for hosting an incredible event that pushed us to ship fast and think big.
+
+Grateful for a team that turns ambition into execution. 🚀
+
+#DataScience #Databricks #Hackathon #MachineLearning #RetailAnalytics #SurvivalAnalysis #CustomerRetention #LuLuGroup
+%md
+🏆 We won the Databricks-hosted hackathon!
+
+Our team built Wallet Share Protection — an ML pipeline that detects high-value customers quietly reducing their shopping diversity before they disengage. Instead of waiting for spend to drop, we catch the pattern of consolidation as it forms, giving CRM teams weeks of early warning.
+
+End-to-end: raw transaction data → survival modeling → actionable risk segments → automated weekly refresh. All on Databricks Lakehouse, all production-ready.
+
+Huge thanks to [Manager's Name] for the trust and support, and to Databricks for hosting an event that pushed us to ship fast and think big.
+
+Full technical deep-dive in the blog 👇 [link]
+
+#DataScience #Databricks #Hackathon #MachineLearning #RetailAnalytics #LuLuGroup
+%md
+🏆 We won the Databricks-hosted hackathon!
+
+Our team built Wallet Share Protection — an ML pipeline that detects VIP customers quietly narrowing their shopping diversity before they disengage. Survival modeling catches the pattern of consolidation early, giving CRM teams a weeks-ahead warning window to act.
+
+We went beyond a model — shipped a full Streamlit app with an interactive dashboard and an AI chatbot, so business users can explore risk segments and ask questions in natural language. End-to-end on Databricks Lakehouse, production-ready.
+
+Huge thanks to [Manager's Name] at LuLu Group International for the support, and to Databricks for hosting an incredible event.
+
+Full technical deep-dive in the blog 👇 [link]
+
+#DataScience #Databricks #Hackathon #MachineLearning #RetailAnalytics #Streamlit #LuLuGroup
+//////////////////////////////////////blog///////////////////////////////////////////
+%md
+# Wallet Share Protection: Winning a Databricks Hackathon with Survival Analysis
+
+*How we built an early-warning ML system that detects customer wallet-share erosion months before traditional churn models.*
+
+---
+
+What if a customer spending the same amount every month is **silently leaving you**?
+
+Most churn models wait for spend to drop. By then, it's too late. Our team found an earlier signal: **category breadth erosion** — a customer who once shopped across many supermarket categories but now buys from only a few is disengaging, even if their total spend looks fine.
+
+This insight became **Wallet Share Protection** — and it won us the Databricks-hosted hackathon at LuLu Group International.
+%md
+## The Problem
+
+In retail, **customers don't leave suddenly — they leave gradually.**
+
+```
+Month 0-2:   Category variety shrinks. Spend stays flat.
+             Traditional RFM: NO SIGNAL
+
+Month 3-5:   Breadth keeps falling. Spend starts declining.
+             OUR MODEL DETECTS RISK HERE
+
+Month 6+:    Full disengagement. Traditional churn triggers - TOO LATE.
+```
+
+By the time traditional models fire, the customer has already moved on. We needed a **2-3 month earlier warning**.
+
+---
+
+## Why Survival Analysis?
+
+This isn't a classification problem. Customers who haven't eroded *yet* aren't "safe" — they're **censored** (we just haven't observed the event yet). Only survival models handle this correctly.
+
+We chose **Cox Proportional Hazards** because it:
+- Handles right-censoring naturally
+- Produces continuous risk scores (not just yes/no)
+- Gives interpretable coefficients
+- Models time-to-event, not just probability
+
+**Our event definition:** 3 consecutive months of strictly declining category breadth. One month could be a holiday. Three is a behavioral shift.
+%md
+## The Pipeline: 9 Steps in 48 Hours
+
+Built entirely on the **Databricks Lakehouse Platform**:
+
+1. **Data Extraction** — Rolling POS transaction data, filtered to VIP supermarket customers
+2. **Monthly Breadth Computation** — Customer x month panel: distinct categories, spend, visits
+3. **Survival Event Labeling** — Flag customers with consecutive months of declining breadth
+4. **Feature Engineering (20+ features)** across four dimensions:
+   - *Trajectory:* breadth slope, drop from peak, time since peak
+   - *Momentum:* consecutive decline streak, acceleration, direction changes
+   - *Spend:* spend trends, averages, period-over-period ratios
+   - *Behavioral:* activity patterns, category concentration
+5. **Cox PH Model** — lifelines library with regularization and feature scaling
+6. **Risk Scoring** — Continuous hazard score bucketed into High / Medium / Low tiers
+7. **Behavioral Clustering** — 4 actionable segments: Sudden Dropper, Gradual Consolidator, Recovering, Stable Multi-Category
+8. **Delta Table Output** — Unity Catalog with full governance and lineage
+9. **CRM Audience Export** — Targetable by risk x segment x region x dropped category
+%md
+## The Key Insight
+
+Of 20+ engineered features, one dominates: **consecutive months of declining category breadth**.
+
+The relationship is striking — as the decline streak grows, erosion probability increases exponentially. At zero consecutive decline months, risk is minimal. At three or more, it becomes near-certain. This gives CRM teams a clear, actionable intervention threshold — months earlier than spend-based triggers.
+
+The surprise: many high-risk customers still have *flat or growing spend*. They're spending more per category as they consolidate — completely invisible to traditional RFM models. The breadth signal catches what spend signals miss.
+%md
+## Production-Ready from Day One
+
+This isn't a hackathon prototype that dies after the demo.
+
+**Train/Score Split Architecture:**
+- **Training** (periodic): Full retrain, save versioned model artifacts
+- **Scoring** (weekly): Load saved model, apply to fresh data, write scores
+- **Smart trigger**: Orchestrator retrains only when model exceeds a freshness threshold
+- **Scheduled**: Automated weekly refresh via Databricks Jobs
+
+**Three Delivery Layers:**
+
+| Layer | Audience | What It Does |
+| --- | --- | --- |
+| Lakeview Dashboard | Executives | Risk distribution, regional breakdown, category heatmaps |
+| Genie Space | Analysts | Natural-language Q&A on all output tables |
+| Streamlit App + AI Chatbot | CRM Ops | Filter, explore, export audiences, ask questions in plain English |
+
+The Streamlit app (deployed on Databricks Apps) transforms scores into action — CRM teams can filter by risk tier, explore individual customers, see which categories are being abandoned, and ask the integrated AI chatbot for insights and recommendations.
+%md
+## From Scores to Campaigns
+
+Risk scores alone don't tell CRM teams *what to do*. Our **Category Drop Analysis** layer identifies which specific categories each at-risk customer is abandoning, then automatically maps to recommended campaign types and priority levels.
+
+Each category gets a recommended intervention strategy based on purchase behavior patterns. The system also applies a **priority framework** — combining risk tier, behavioral segment, and severity of category decline to determine urgency of outreach.
+
+This transforms a statistical model into an **operational playbook** — specific customers, specific categories, specific actions, specific timelines. No interpretation needed by CRM teams; it's ready to activate.
+%md
+## Lessons Learned
+
+**What worked:**
+- Starting with the business problem, not the algorithm. The first 2 hours were whiteboarding, not coding.
+- Feature engineering > model complexity. A single interpretable model with well-crafted features outperformed complex ensembles.
+- Building for production in parallel with experimentation. The Train/Score split wasn't an afterthought.
+- Multiple stakeholder interfaces — same data, three delivery formats tailored to each audience.
+
+**What surprised us:**
+- Risk is uniformly distributed across all regions. It's behavioral, not competitive.
+- Spend is a *lagging* indicator — many high-risk customers still have flat spend while breadth is eroding.
+- One feature (consecutive decline streak) does most of the heavy lifting.
+
+---
+
+## Tech Stack
+
+PySpark | lifelines (Cox PH) | scikit-learn | Delta Lake + Unity Catalog | Databricks Jobs | Lakeview Dashboard | Genie Space | Streamlit on Databricks Apps | Azure
+
+---
+
+## Final Thoughts
+
+This system is **already running in production** — scoring our VIP base weekly, generating category-specific campaign triggers, and giving CRM teams a 2-3 month head start on retention.
+
+The core lesson: **don't wait for customers to leave. Watch how they narrow.** Category breadth is the canary in the coal mine.
+
+---
+
+*Built during a 48-hour Databricks-hosted hackathon with lifelines, PySpark, Streamlit, and a lot of coffee.*
+
+*#DataScience #MachineLearning #SurvivalAnalysis #RetailAnalytics #Databricks #CustomerRetention*

@@ -1,0 +1,156 @@
+%md
+# Wallet Share Protection — Weekly Refresh Pipeline
+
+**Purpose:** Smart orchestrator that decides whether to **retrain** or just **re-score**, then refreshes all downstream tables.
+
+**Logic:**
+- Checks if a trained model exists and its age
+- If model is **missing or > 30 days old** → runs full **Training Pipeline** (retrain + save new versioned pkl)
+- Then always runs **Scoring Pipeline** (inference only — loads saved model, scores fresh data)
+- Then always runs **Category Drop Analysis**
+
+**Notebooks:**
+| Notebook | Role | When |
+|----------|------|------|
+| Wallet Share Protection UAE Pipeline | Full retrain (Steps 1–5B) | Monthly (when model > 30 days) |
+| WSP Weekly Scoring (Inference Only) | Score using saved pkl | Every week |
+| Category Drop Analysis UAE | Category-level insights | Every week |
+
+**Schedule:** Weekly (Monday 6:00 AM GST) — retraining happens automatically when model is stale.
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+import os
+import pickle
+from datetime import date, datetime
+
+# Notebook paths
+TRAIN_NOTEBOOK    = "/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/Wallet Share Protection UAE Pipeline"
+SCORE_NOTEBOOK    = "/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/WSP Weekly Scoring (Inference Only)"
+CATEGORY_NOTEBOOK = "/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/Category Drop Analysis UAE"
+
+# Model directory
+MODEL_DIR = "/Workspace/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/models"
+
+# Thresholds
+MODEL_MAX_AGE_DAYS = 30   # Retrain if model older than this
+TIMEOUT = 2400            # 40 minutes per notebook (training is heavy)
+
+print("Wallet Share Protection — Weekly Refresh Pipeline")
+print("=" * 60)
+print(f"  Train:    {TRAIN_NOTEBOOK.split('/')[-1]}")
+print(f"  Score:    {SCORE_NOTEBOOK.split('/')[-1]}")
+print(f"  Category: {CATEGORY_NOTEBOOK.split('/')[-1]}")
+print(f"  Model dir: {MODEL_DIR}")
+print(f"  Max model age: {MODEL_MAX_AGE_DAYS} days")
+print(f"  Timeout: {TIMEOUT}s per notebook")
+# ============================================================================
+# STEP 1: CHECK MODEL FRESHNESS & RETRAIN IF NEEDED
+# ============================================================================
+
+def get_model_age():
+    """Check if latest model exists and return its age in days."""
+    metadata_path = os.path.join(MODEL_DIR, "model_metadata_latest.pkl")
+    if not os.path.exists(metadata_path):
+        return None  # No model exists
+    with open(metadata_path, "rb") as f:
+        metadata = pickle.load(f)
+    model_date = datetime.strptime(metadata['version'], '%Y%m%d').date()
+    return (date.today() - model_date).days
+
+model_age = get_model_age()
+
+if model_age is None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] ⚠️  NO MODEL FOUND — must train first")
+    needs_training = True
+elif model_age > MODEL_MAX_AGE_DAYS:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] ⚠️  Model is {model_age} days old (limit: {MODEL_MAX_AGE_DAYS}) — retraining")
+    needs_training = True
+else:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] ✓ Model is {model_age} days old — fresh, skipping training")
+    needs_training = False
+
+# Run training if needed
+if needs_training:
+    print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Starting: TRAINING PIPELINE...")
+    print("=" * 60)
+    try:
+        result_train = dbutils.notebook.run(TRAIN_NOTEBOOK, TIMEOUT)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Training Pipeline COMPLETE")
+        print(f"  Result: {result_train}")
+        # Verify new model was saved
+        new_age = get_model_age()
+        print(f"  New model age: {new_age} days")
+    except Exception as e:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Training Pipeline FAILED: {str(e)}")
+        raise
+else:
+    print("  Skipping training — proceeding to scoring.")
+# ============================================================================
+# STEP 2: RUN SCORING (INFERENCE ONLY — SKIP IF TRAINING JUST RAN)
+# ============================================================================
+# The Training Pipeline already scores all customers (Steps 6-8).
+# We only need the Score notebook on weeks where training was skipped.
+# ============================================================================
+
+if needs_training:
+    print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Skipping Score notebook — Training already wrote fresh scores.")
+else:
+    print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Starting: SCORING (inference only)...")
+    print("=" * 60)
+    try:
+        result_score = dbutils.notebook.run(SCORE_NOTEBOOK, TIMEOUT)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Scoring COMPLETE")
+        print(f"  Result: {result_score}")
+    except Exception as e:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Scoring FAILED: {str(e)}")
+        raise
+# ============================================================================
+# STEP 3: RUN CATEGORY DROP ANALYSIS
+# ============================================================================
+
+print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Starting: CATEGORY DROP ANALYSIS...")
+print("=" * 60)
+
+try:
+    result_cat = dbutils.notebook.run(CATEGORY_NOTEBOOK, TIMEOUT)
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] Category Drop Analysis COMPLETE")
+    print(f"  Result: {result_cat}")
+except Exception as e:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] Category Drop Analysis FAILED: {str(e)}")
+    raise
+# ============================================================================
+# STEP 4: VALIDATION — CONFIRM ALL TABLES REFRESHED
+# ============================================================================
+
+print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Validating output tables...")
+print("=" * 60)
+
+validation_tables = [
+    "dev.analytics.pp_wallet_share_protection_scores_uae",
+    "dev.analytics.pp_category_drop_analysis_uae",
+    "dev.analytics.pp_customer_category_drops_uae"
+]
+
+all_ok = True
+for tbl in validation_tables:
+    try:
+        count = spark.table(tbl).count()
+        print(f"  ✓ {tbl}: {count:,} rows")
+    except Exception as e:
+        print(f"  ✗ {tbl}: MISSING or ERROR — {str(e)}")
+        all_ok = False
+
+# Model version info
+with open(os.path.join(MODEL_DIR, "model_metadata_latest.pkl"), "rb") as f:
+    final_metadata = pickle.load(f)
+
+print(f"\n{'='*60}")
+print(f"WEEKLY REFRESH {'COMPLETE' if all_ok else 'COMPLETED WITH WARNINGS'}")
+print(f"{'='*60}")
+print(f"  Model version: {final_metadata['version']}")
+print(f"  Model C-index: {final_metadata['c_index']:.3f}")
+print(f"  Retrained this run: {'YES' if needs_training else 'NO (used existing)'}")
+print(f"  Scoring date: {date.today()}")
+print(f"\n  Dashboard, Genie Space, and App will reflect new data immediately.")
+print(f"[{datetime.now().strftime('%H:%M:%S')}] Pipeline finished.")

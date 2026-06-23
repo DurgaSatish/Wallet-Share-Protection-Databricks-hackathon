@@ -1,0 +1,524 @@
+%md
+# WSP Weekly Scoring — Inference Only (No Retraining)
+
+**Purpose:** Scores all UAE VIP customers using the **latest saved Cox PH model** without retraining. Much faster than the full training pipeline (~5 min vs ~20 min).
+
+**Prerequisite:** The training notebook must have run at least once to produce model pickle files in the `models/` folder.
+
+**What this notebook does:**
+1. Loads the latest versioned model, scaler, and feature list from pickle
+2. Extracts fresh 9-month transaction data for VIP customers
+3. Computes monthly category breadth & features (same logic as training)
+4. Applies the saved scaler (transform only, no fit)
+5. Predicts hazard scores using the saved model
+6. Assigns risk tiers and behavioral segments (KMeans)
+7. Writes output to `dev.analytics.pp_wallet_share_protection_scores_uae`
+
+**Schedule:** Weekly (via orchestrator). Training happens monthly; scoring happens every week.
+%pip install lifelines --quiet
+# Only restart in interactive mode — when run as child via dbutils.notebook.run(), restartPython() terminates the child prematurely.
+try:
+    is_job_run = dbutils.notebook.entry_point.getDbutils().notebook().getContext().currentRunId().isDefined()
+except:
+    is_job_run = False
+
+if not is_job_run:
+    dbutils.library.restartPython()
+# ============================================================================
+# STEP 1: LOAD SAVED MODEL ARTIFACTS
+# ============================================================================
+import pickle
+import os
+import json
+from datetime import datetime, timedelta, date
+from dateutil.relativedelta import relativedelta
+import pandas as pd
+import numpy as np
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+from lifelines import CoxPHFitter
+import matplotlib.pyplot as plt
+
+MODEL_DIR = "/Workspace/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/models"
+
+# Load latest model artifacts
+with open(os.path.join(MODEL_DIR, "cox_ph_model_latest.pkl"), "rb") as f:
+    cph = pickle.load(f)
+
+with open(os.path.join(MODEL_DIR, "scaler_latest.pkl"), "rb") as f:
+    scaler = pickle.load(f)
+
+with open(os.path.join(MODEL_DIR, "model_features_latest.pkl"), "rb") as f:
+    feature_columns = pickle.load(f)
+
+with open(os.path.join(MODEL_DIR, "model_metadata_latest.pkl"), "rb") as f:
+    metadata = pickle.load(f)
+
+print("="*60)
+print("MODEL LOADED SUCCESSFULLY")
+print("="*60)
+print(f"  Model version:  {metadata['version']}")
+print(f"  Trained at:     {metadata['trained_at']}")
+print(f"  C-index:        {metadata['c_index']:.3f}")
+print(f"  Features ({metadata['n_features']}):  {feature_columns}")
+print(f"  Training rows:  {metadata['training_rows']:,}")
+print(f"  Event rate:     {metadata['event_rate']*100:.1f}%")
+
+# Check model age
+model_date = datetime.strptime(metadata['version'], '%Y%m%d').date()
+model_age_days = (date.today() - model_date).days
+print(f"\n  Model age: {model_age_days} days")
+if model_age_days > 45:
+    print("  ⚠️ WARNING: Model is older than 45 days — consider retraining!")
+else:
+    print("  ✓ Model is fresh (< 45 days old)")
+
+# List all available versions
+versions = sorted(set(
+    f.split('_')[-1].replace('.pkl', '')
+    for f in os.listdir(MODEL_DIR)
+    if f.startswith('cox_ph_model_') and 'latest' not in f
+))
+print(f"\n  Available model versions: {versions}")
+# ============================================================================
+# STEP 2: DATA EXTRACTION (Same as training — fresh transaction window)
+# ============================================================================
+
+# Configuration
+SEGMENT_TABLE   = "analytics.segment.customer_segments"
+SEGMENT_MONTH   = 202604
+SEGMENT_COUNTRY = "uae"
+SEGMENT_FILTER  = "VIP"
+SUPERMARKET_CLASS = "SUPER MARKET"
+
+end_date = datetime.now().date()
+start_date = end_date - relativedelta(months=9)
+region_lookback_start = end_date - timedelta(days=90)
+
+print(f"Scoring date: {end_date}")
+print(f"Transaction window: {start_date} to {end_date}")
+print(f"Using model version: {metadata['version']}")
+print("="*60)
+
+# Load transactions
+df_transactions = (
+    spark.table("gold.transaction.uae_pos_transactions")
+    .filter(
+        (F.col("transaction_date") >= F.lit(start_date)) &
+        (F.col("transaction_date") <= F.lit(end_date)) &
+        (F.col("customer_id").isNotNull()) &
+        (F.col("amount") > 0)
+    )
+    .select(
+        F.col("customer_id").cast("bigint").alias("customer_id"),
+        "transaction_date", "transaction_id",
+        F.col("product_id").cast("string").alias("product_id"),
+        F.col("store_id").cast("bigint").alias("store_id"),
+        F.col("amount").alias("net_amount")
+    )
+)
+
+# Load material master
+df_materials = (
+    spark.table("gold.material.material_master")
+    .select(
+        F.col("material_id").cast("string").alias("product_id"),
+        F.col("category_id").cast("int").alias("category_id"),
+        "category_name",
+        F.col("department_class_name")
+    )
+    .dropDuplicates(["product_id"])
+)
+
+# Load store master
+df_stores = (
+    spark.table("gold.store.store_master")
+    .select(F.col("store_id").cast("bigint").alias("store_id"), "region_name")
+    .dropDuplicates(["store_id"])
+)
+
+# VIP universe
+df_vip_universe = (
+    spark.table(SEGMENT_TABLE)
+    .filter(
+        (F.col("month_year") == SEGMENT_MONTH) &
+        (F.col("country") == SEGMENT_COUNTRY) &
+        (F.col("segment") == SEGMENT_FILTER)
+    )
+    .select(F.col("customer_id").cast("bigint").alias("customer_id"))
+    .dropDuplicates(["customer_id"])
+)
+
+# Customer attributes
+df_customer_attrs = (
+    spark.table("dev.sandbox.RO_Hack_UAE_customer_attributes")
+    .filter(F.col("lhr_date").isNotNull())
+    .select(
+        F.col("customer_id").cast("bigint").alias("customer_id"),
+        "lhr_date", "core_segment", F.col("segment").alias("crm_segment"),
+        "maturity_band", "recency_band", F.col("nationality_final").alias("nationality"),
+        F.col("recency").cast("double"), F.col("maturity").cast("double"),
+        F.col("visit_probability_30").cast("double"),
+        F.col("decrease_cohort").cast("int"),
+        F.col("ATV_last_6_month").cast("double"),
+        F.col("RPC_last_6_month").cast("double"),
+        F.col("sale_decile").cast("int"),
+        F.col("last_6_month_sale").cast("double"),
+        F.col("last_6_month_trxns").cast("double")
+    )
+    .dropDuplicates(["customer_id"])
+)
+
+# Apply VIP + loyalty filters
+df_customer_attrs = df_customer_attrs.join(df_vip_universe, on="customer_id", how="inner")
+df_transactions = df_transactions.join(df_vip_universe, on="customer_id", how="inner")
+df_transactions = df_transactions.join(df_customer_attrs.select("customer_id"), on="customer_id", how="inner")
+
+print(f"VIP loyalty customers: {df_customer_attrs.count():,}")
+print(f"Transactions loaded: {df_transactions.count():,}")
+# ============================================================================
+# STEP 3: MONTHLY BREADTH + FEATURE ENGINEERING
+# ============================================================================
+# Same logic as training Steps 2 & 4, but no event labeling needed.
+# ============================================================================
+
+# Join to supermarket categories
+df_txn_supermarket = (
+    df_transactions
+    .join(df_materials.select("product_id", "category_id", "category_name", "department_class_name"), on="product_id", how="inner")
+    .filter(F.col("department_class_name") == SUPERMARKET_CLASS)
+    .join(df_stores, on="store_id", how="left")
+    .withColumn("year_month", F.date_format(F.col("transaction_date"), "yyyy-MM"))
+    .filter(F.col("category_id").isNotNull())
+)
+
+# Primary region (last 90 days)
+w_region = Window.partitionBy("customer_id").orderBy(F.desc("region_txn_count"), F.desc("region_spend"), F.asc_nulls_last("region_name"))
+df_primary_region = (
+    df_txn_supermarket
+    .filter(F.col("transaction_date") >= F.lit(region_lookback_start))
+    .groupBy("customer_id", "region_name")
+    .agg(F.countDistinct("transaction_id").alias("region_txn_count"), F.sum("net_amount").alias("region_spend"))
+    .withColumn("region_rank", F.row_number().over(w_region))
+    .filter(F.col("region_rank") == 1)
+    .select("customer_id", F.coalesce(F.col("region_name"), F.lit("Unknown")).alias("region_name"))
+)
+
+# Monthly breadth
+w_top_cat = Window.partitionBy("customer_id", "year_month").orderBy(F.desc("cat_txn_count"), F.desc("cat_spend"), F.asc("category_id"))
+df_cat_freq = (
+    df_txn_supermarket.groupBy("customer_id", "year_month", "category_id", "category_name")
+    .agg(F.countDistinct("transaction_id").alias("cat_txn_count"), F.sum("net_amount").alias("cat_spend"))
+    .withColumn("cat_rank", F.row_number().over(w_top_cat))
+)
+df_top_cat = df_cat_freq.filter(F.col("cat_rank") == 1).select("customer_id", "year_month", F.col("category_id").alias("top_category_id"), F.col("category_name").alias("top_category_name"))
+
+df_monthly_breadth = (
+    df_txn_supermarket.groupBy("customer_id", "year_month")
+    .agg(
+        F.countDistinct("category_id").alias("breadth_score"),
+        F.sum("net_amount").alias("total_spend"),
+        F.countDistinct("transaction_id").alias("visit_count")
+    )
+    .join(df_top_cat, on=["customer_id", "year_month"], how="left")
+)
+
+# Feature window (last 6 months)
+all_months = sorted([r[0] for r in df_monthly_breadth.select("year_month").distinct().collect()])
+event_months = all_months[-6:] if len(all_months) >= 6 else all_months
+N = len(event_months)
+SUM_X = float(N * (N + 1) / 2)
+SUM_XX = float(N * (N + 1) * (2 * N + 1) / 6)
+DENOM = float(N * SUM_XX - SUM_X ** 2)
+
+print(f"Feature months: {event_months}")
+print(f"Building features for scoring...")
+
+# Complete panel
+df_feature_months = spark.createDataFrame([(m,) for m in event_months], ["year_month"])
+df_customer_base = df_customer_attrs.select("customer_id").dropDuplicates(["customer_id"])
+df_monthly_complete = (
+    df_customer_base.crossJoin(df_feature_months)
+    .join(df_monthly_breadth.filter(F.col("year_month").isin(event_months)), on=["customer_id", "year_month"], how="left")
+    .fillna({"breadth_score": 0.0, "total_spend": 0.0, "visit_count": 0.0})
+)
+
+# Indexed
+w_order = Window.partitionBy("customer_id").orderBy("year_month")
+df_monthly_indexed = (
+    df_monthly_complete
+    .withColumn("midx", F.row_number().over(w_order).cast("double"))
+    .withColumn("xi_b", F.col("midx") * F.col("breadth_score").cast("double"))
+    .withColumn("xi_s", F.col("midx") * F.col("total_spend"))
+    .withColumn("active_month_flag", F.when(F.col("total_spend") > 0, F.lit(1.0)).otherwise(F.lit(0.0)))
+)
+
+# Current breadth & peak timing
+last_month = sorted(event_months)[-1]
+df_breadth_current = df_monthly_indexed.filter(F.col("year_month") == last_month).select("customer_id", F.col("breadth_score").cast("double").alias("breadth_current"))
+w_peak = Window.partitionBy("customer_id").orderBy(F.desc("breadth_score"), F.desc("midx"))
+df_peak_timing = df_monthly_indexed.withColumn("pk_rank", F.row_number().over(w_peak)).filter(F.col("pk_rank") == 1).select("customer_id", (F.lit(float(N)) - F.col("midx")).alias("months_since_peak"))
+
+# Seasonality features
+df_txn_event_window = df_txn_supermarket.filter(F.col("year_month").isin(event_months))
+df_category_concentration = (
+    df_txn_event_window.groupBy("customer_id", "category_id").agg(F.sum("net_amount").alias("category_spend"))
+    .groupBy("customer_id").agg((F.max("category_spend") / F.sum("category_spend")).alias("top_category_spend_share"))
+)
+df_timing_features = (
+    df_txn_event_window
+    .withColumn("is_weekend", F.when(F.dayofweek("transaction_date").isin([1, 7]), F.lit(1.0)).otherwise(F.lit(0.0)))
+    .groupBy("customer_id").agg(F.avg("is_weekend").alias("weekend_txn_share"))
+)
+
+# Main aggregation
+df_features_spark = (
+    df_monthly_indexed.groupBy("customer_id").agg(
+        F.max(F.col("breadth_score").cast("double")).alias("breadth_peak"),
+        F.stddev_samp("breadth_score").alias("breadth_volatility"),
+        F.avg("total_spend").alias("avg_monthly_spend"),
+        F.avg("visit_count").alias("avg_visit_count"),
+        F.avg("active_month_flag").alias("active_month_ratio"),
+        F.avg(F.when(F.col("midx") <= N - 3, F.col("breadth_score"))).alias("breadth_prev_3m_avg"),
+        F.avg(F.when(F.col("midx") > N - 3, F.col("breadth_score"))).alias("breadth_recent_3m_avg"),
+        F.avg(F.when(F.col("midx") <= N - 3, F.col("total_spend"))).alias("spend_prev_3m_avg"),
+        F.avg(F.when(F.col("midx") > N - 3, F.col("total_spend"))).alias("spend_recent_3m_avg"),
+        F.sum(F.col("breadth_score").cast("double")).alias("sy_b"),
+        F.sum("xi_b").alias("sxy_b"),
+        F.sum("total_spend").alias("sy_s"),
+        F.sum("xi_s").alias("sxy_s")
+    )
+    .withColumn("breadth_slope", (F.lit(N) * F.col("sxy_b") - F.lit(SUM_X) * F.col("sy_b")) / F.lit(DENOM))
+    .withColumn("spend_slope", (F.lit(N) * F.col("sxy_s") - F.lit(SUM_X) * F.col("sy_s")) / F.lit(DENOM))
+    .withColumn("atv", F.when(F.col("avg_visit_count") > 0, F.col("avg_monthly_spend") / F.col("avg_visit_count")).otherwise(F.lit(0.0)))
+    .withColumn("breadth_recent_vs_prev_3m_ratio",
+        F.when(F.col("breadth_prev_3m_avg") > 0, F.least(F.col("breadth_recent_3m_avg") / F.col("breadth_prev_3m_avg"), F.lit(5.0)))
+         .when(F.col("breadth_recent_3m_avg") > 0, F.lit(2.0)).otherwise(F.lit(1.0)))
+    .withColumn("spend_recent_vs_prev_3m_ratio",
+        F.when(F.col("spend_prev_3m_avg") > 0, F.least(F.col("spend_recent_3m_avg") / F.col("spend_prev_3m_avg"), F.lit(5.0)))
+         .when(F.col("spend_recent_3m_avg") > 0, F.lit(2.0)).otherwise(F.lit(1.0)))
+    .drop("sy_b", "sxy_b", "sy_s", "sxy_s", "avg_visit_count")
+)
+
+# Join all features
+df_features_spark = (
+    df_features_spark
+    .join(df_breadth_current, "customer_id", "left")
+    .join(df_peak_timing, "customer_id", "left")
+    .join(df_category_concentration, "customer_id", "left")
+    .join(df_timing_features, "customer_id", "left")
+    .join(df_primary_region, "customer_id", "left")
+    .withColumn("breadth_current", F.coalesce(F.col("breadth_current"), F.lit(0.0)))
+    .withColumn("months_since_peak", F.coalesce(F.col("months_since_peak"), F.lit(0.0)))
+    .withColumn("breadth_drop_pct",
+        F.when(F.col("breadth_peak") > 0,
+            F.greatest((F.col("breadth_peak") - F.col("breadth_current")) / F.col("breadth_peak") * 100.0, F.lit(0.0))
+        ).otherwise(F.lit(0.0)))
+    .fillna({"breadth_volatility": 0.0, "breadth_slope": 0.0, "spend_slope": 0.0,
+             "avg_monthly_spend": 0.0, "atv": 0.0, "breadth_peak": 0.0,
+             "active_month_ratio": 0.0, "breadth_prev_3m_avg": 0.0,
+             "breadth_recent_3m_avg": 0.0, "spend_prev_3m_avg": 0.0,
+             "spend_recent_3m_avg": 0.0, "breadth_recent_vs_prev_3m_ratio": 1.0,
+             "spend_recent_vs_prev_3m_ratio": 1.0, "top_category_spend_share": 0.0,
+             "weekend_txn_share": 0.0, "region_name": "Unknown"})
+)
+
+print(f"Features computed: {df_features_spark.count():,} customers")
+# ============================================================================
+# STEP 4: MOMENTUM FEATURES + PROFILE ENRICHMENT
+# ============================================================================
+
+# 4A: Momentum features from monthly breadth series
+df_breadth_pivot = (
+    df_monthly_breadth.filter(F.col("year_month").isin(event_months))
+    .groupBy("customer_id").pivot("year_month").agg(F.first("breadth_score"))
+)
+df_breadth_pd = df_breadth_pivot.toPandas()
+breadth_cols = sorted([c for c in df_breadth_pd.columns if c != 'customer_id'])
+df_breadth_pd[breadth_cols] = df_breadth_pd[breadth_cols].ffill(axis=1).fillna(0)
+
+# Compute momentum features
+def compute_momentum(row, cols):
+    vals = [row[c] for c in cols]
+    # Consecutive decline months
+    consec = 0
+    max_consec = 0
+    for i in range(1, len(vals)):
+        if vals[i] < vals[i-1]:
+            consec += 1
+            max_consec = max(max_consec, consec)
+        else:
+            consec = 0
+    # Last month change
+    last_change = vals[-1] - vals[-2] if len(vals) >= 2 else 0
+    # Acceleration
+    if len(vals) >= 3:
+        accel = (vals[-1] - vals[-2]) - (vals[-2] - vals[-3])
+    else:
+        accel = 0
+    # Pct months declining
+    declines = sum(1 for i in range(1, len(vals)) if vals[i] < vals[i-1])
+    pct_declining = declines / (len(vals) - 1) if len(vals) > 1 else 0
+    return max_consec, last_change, accel, pct_declining
+
+momentum_results = df_breadth_pd.apply(lambda r: compute_momentum(r, breadth_cols), axis=1)
+df_breadth_pd['consecutive_decline_months'] = [r[0] for r in momentum_results]
+df_breadth_pd['last_month_breadth_change'] = [r[1] for r in momentum_results]
+df_breadth_pd['breadth_acceleration'] = [r[2] for r in momentum_results]
+df_breadth_pd['pct_months_declining'] = [r[3] for r in momentum_results]
+
+df_momentum = spark.createDataFrame(
+    df_breadth_pd[['customer_id', 'consecutive_decline_months', 'last_month_breadth_change',
+                   'breadth_acceleration', 'pct_months_declining']]
+)
+
+# Join momentum to main features
+df_features_spark = df_features_spark.join(df_momentum, on="customer_id", how="left").fillna({
+    "consecutive_decline_months": 0, "last_month_breadth_change": 0,
+    "breadth_acceleration": 0, "pct_months_declining": 0
+})
+
+# 4B: Convert to pandas and enrich with customer attributes
+df_features_pd = df_features_spark.toPandas()
+df_features_pd["customer_id"] = df_features_pd["customer_id"].astype(str)
+
+df_attrs_pd = df_customer_attrs.toPandas()
+df_attrs_pd["customer_id"] = df_attrs_pd["customer_id"].astype(str)
+
+df_scoring_data = df_features_pd.merge(
+    df_attrs_pd[['customer_id', 'lhr_date', 'core_segment', 'crm_segment',
+                 'maturity_band', 'recency_band', 'nationality',
+                 'recency', 'maturity', 'visit_probability_30',
+                 'decrease_cohort', 'ATV_last_6_month', 'RPC_last_6_month',
+                 'sale_decile', 'last_6_month_sale', 'last_6_month_trxns']],
+    on='customer_id', how='left'
+)
+
+# Loyalty tenure
+today = pd.Timestamp.now().normalize()
+df_scoring_data['lhr_date_parsed'] = pd.to_datetime(df_scoring_data['lhr_date'], errors='coerce')
+df_scoring_data['loyalty_tenure_months'] = ((today - df_scoring_data['lhr_date_parsed']).dt.days / 30.44).fillna(0).astype(int)
+df_scoring_data['is_happiness_member'] = df_scoring_data['lhr_date'].notna().astype(int)
+
+# Fill numeric gaps
+for col in ['recency', 'maturity', 'visit_probability_30', 'ATV_last_6_month', 'RPC_last_6_month', 'last_6_month_sale', 'last_6_month_trxns']:
+    df_scoring_data[col] = df_scoring_data[col].fillna(0)
+df_scoring_data['decrease_cohort'] = df_scoring_data['decrease_cohort'].fillna(0).astype(int)
+df_scoring_data['sale_decile'] = df_scoring_data['sale_decile'].fillna(5).astype(int)
+
+print(f"Scoring dataset ready: {len(df_scoring_data):,} customers")
+print(f"Features to score: {feature_columns}")
+# ============================================================================
+# STEP 5: SCORE USING SAVED MODEL (NO RETRAINING)
+# ============================================================================
+
+# Prepare feature matrix (same columns as training)
+df_score_matrix = df_scoring_data[feature_columns].copy()
+df_score_matrix = df_score_matrix.replace([np.inf, -np.inf], np.nan)
+df_score_matrix = df_score_matrix.apply(lambda col: col.fillna(col.median()))
+
+# Apply saved scaler (TRANSFORM only — not fit_transform!)
+df_score_matrix[feature_columns] = scaler.transform(df_score_matrix[feature_columns])
+
+# Predict log partial hazard
+log_partial_hazard = cph.predict_log_partial_hazard(df_score_matrix)
+df_scoring_data['log_partial_hazard'] = log_partial_hazard.values
+
+# Normalize to 0-100
+lph_min = df_scoring_data['log_partial_hazard'].replace([np.inf, -np.inf], np.nan).quantile(0.01)
+lph_max = df_scoring_data['log_partial_hazard'].replace([np.inf, -np.inf], np.nan).quantile(0.99)
+
+# Use raw_concordance from metadata to determine direction
+raw_concordance = metadata['raw_concordance']
+if raw_concordance < 0.5:
+    df_scoring_data['hazard_score'] = (
+        (lph_max - df_scoring_data['log_partial_hazard'].clip(lph_min, lph_max)) / (lph_max - lph_min) * 100
+    ).round(1)
+    print(f"Score direction: INVERTED (raw C={raw_concordance:.3f})")
+else:
+    df_scoring_data['hazard_score'] = (
+        (df_scoring_data['log_partial_hazard'].clip(lph_min, lph_max) - lph_min) / (lph_max - lph_min) * 100
+    ).round(1)
+    print(f"Score direction: NORMAL (raw C={raw_concordance:.3f})")
+
+# Risk tiers (percentile-based)
+p80 = df_scoring_data['hazard_score'].quantile(0.80)
+p50 = df_scoring_data['hazard_score'].quantile(0.50)
+df_scoring_data['risk_tier'] = df_scoring_data['hazard_score'].apply(
+    lambda s: 'High Risk' if s >= p80 else ('Medium Risk' if s >= p50 else 'Low Risk')
+)
+
+print(f"\nScoring complete: {len(df_scoring_data):,} customers")
+print(f"  High Risk (>={p80:.1f}): {(df_scoring_data['risk_tier']=='High Risk').sum():,}")
+print(f"  Medium Risk: {(df_scoring_data['risk_tier']=='Medium Risk').sum():,}")
+print(f"  Low Risk: {(df_scoring_data['risk_tier']=='Low Risk').sum():,}")
+# ============================================================================
+# STEP 6: BEHAVIORAL CLUSTERING (KMeans k=4)
+# ============================================================================
+
+cluster_features = ['breadth_slope', 'breadth_peak', 'breadth_current',
+                    'breadth_drop_pct', 'breadth_volatility', 'months_since_peak']
+
+df_cluster = df_scoring_data[['customer_id'] + cluster_features].copy()
+df_cluster = df_cluster.replace([np.inf, -np.inf], np.nan).fillna(0)
+
+cluster_scaler = StandardScaler()
+X_scaled = cluster_scaler.fit_transform(df_cluster[cluster_features])
+
+kmeans = KMeans(n_clusters=4, random_state=42, n_init=10)
+df_cluster['cluster'] = kmeans.fit_predict(X_scaled)
+
+# Label clusters by sorting on breadth_slope
+centroids = pd.DataFrame(cluster_scaler.inverse_transform(kmeans.cluster_centers_), columns=cluster_features)
+centroids['cluster'] = range(4)
+sorted_clusters = centroids.sort_values('breadth_slope')['cluster'].tolist()
+segment_labels = ['Sudden Dropper', 'Gradual Consolidator', 'Stable Multi-Category', 'Recovering']
+cluster_to_segment = dict(zip(sorted_clusters, segment_labels))
+
+df_scoring_data['segment'] = df_cluster['cluster'].map(cluster_to_segment)
+
+print("Segment distribution:")
+print(df_scoring_data['segment'].value_counts())
+print(f"\nSegment x Risk Tier:")
+print(pd.crosstab(df_scoring_data['segment'], df_scoring_data['risk_tier']))
+# ============================================================================
+# STEP 7: WRITE OUTPUT TO DELTA TABLE
+# ============================================================================
+
+df_scoring_data['scoring_date'] = pd.Timestamp.now().date()
+df_scoring_data['model_version'] = metadata['version']
+
+output_columns = [
+    'customer_id', 'region_name', 'loyalty_tenure_months', 'is_happiness_member',
+    'breadth_current', 'breadth_peak', 'breadth_drop_pct', 'breadth_slope',
+    'breadth_volatility', 'months_since_peak', 'active_month_ratio',
+    'breadth_prev_3m_avg', 'breadth_recent_3m_avg', 'breadth_recent_vs_prev_3m_ratio',
+    'spend_prev_3m_avg', 'spend_recent_3m_avg', 'spend_recent_vs_prev_3m_ratio',
+    'weekend_txn_share', 'top_category_spend_share',
+    'avg_monthly_spend', 'spend_slope', 'atv',
+    'core_segment', 'crm_segment', 'maturity_band', 'recency_band', 'nationality',
+    'recency', 'maturity', 'visit_probability_30', 'decrease_cohort', 'sale_decile',
+    'hazard_score', 'risk_tier', 'segment',
+    'scoring_date', 'model_version'
+]
+
+available_cols = [c for c in output_columns if c in df_scoring_data.columns]
+df_output = df_scoring_data[available_cols].copy()
+
+FULL_TABLE_NAME = "dev.analytics.pp_wallet_share_protection_scores_uae"
+
+df_output_spark = spark.createDataFrame(df_output)
+df_output_spark.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(FULL_TABLE_NAME)
+
+print(f"\n{'='*60}")
+print(f"SCORING COMPLETE — INFERENCE ONLY (no retraining)")
+print(f"{'='*60}")
+print(f"  Table: {FULL_TABLE_NAME}")
+print(f"  Rows:  {spark.table(FULL_TABLE_NAME).count():,}")
+print(f"  Model: v{metadata['version']} (C-index: {metadata['c_index']:.3f})")
+print(f"  Date:  {date.today()}")
+
+# Return success for orchestrator
+dbutils.notebook.exit(f"SUCCESS|scored={len(df_output):,}|model={metadata['version']}")

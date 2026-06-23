@@ -1,0 +1,609 @@
+%md
+# Wallet Share Protection — UAE
+## Complete Project Documentation (Updated 2026-06-04)
+
+---
+
+## 1. Executive Summary
+
+**Wallet Share Protection** is a production-grade early-warning ML system built for LuLu Group International that identifies high-value UAE customers who are quietly reducing the variety of supermarket categories they purchase from — before they fully disengage. In retail loyalty programs, a shrinking category footprint is often an earlier and more actionable signal than a complete drop in spend.
+
+**Core Insight:** A customer who once bought across 15+ supermarket categories (bakery, dairy, snacks, household) but now concentrates in just 3–4 areas is exhibiting wallet-share erosion — even if their total spend hasn't visibly declined yet. By detecting this behavioral shift 2–3 months before spend drops, we can intervene proactively with targeted category-level campaigns.
+
+**Business Impact (Current Scoring Run — 2026-06-04):**
+- **166,629 VIP customers** scored across the UAE
+- **33,459 High Risk** customers identified (20.1%) with avg hazard score of 80.8
+- **AED 73M+ monthly spend at risk** across 72 affected categories
+- **Top categories losing customers:** HOME BAKING (70K), PULSES & SPICES (59K), BISCUITS & CAKES (59K), SNACKS (59K), LONG LIFE DAIRY (58K)
+- Model accuracy: **C-index = 0.895** (correctly ranks 89.5% of customer pairs by risk)
+
+**Deliverables:**
+- Survival analysis ML model (Cox Proportional Hazards) with automated Train/Score split architecture
+- Risk tiering (High / Medium / Low) with behavioral segmentation (4 KMeans clusters)
+- Category Drop Analysis with campaign-ready recommendations per category
+- Lakeview Dashboard for executive visibility
+- Genie Space for natural-language exploration
+- Streamlit App for CRM team daily operations
+- 3 Delta tables in Unity Catalog for downstream integration
+- Scheduled weekly refresh job with smart retraining logic
+
+---
+
+## 2. System Architecture
+
+### 2.1 End-to-End Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────────────┐
+│                            DATA SOURCES (Gold + Dev Layers)                              │
+├─────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                         │
+│  gold.transaction.uae_pos_transactions     (413M rows, 9-month rolling window)          │
+│  gold.material.material_master             (product → category/dept hierarchy)          │
+│  gold.store.store_master                   (store → region mapping)                     │
+│  gold.customer.vynamic_customer_profile    (loyalty profiles)                           │
+│  dev.sandbox.RO_Hack_UAE_customer_attributes  (CRM: tenure, nationality, decile)       │
+│  analytics.segment.customer_segments       (VIP universe: ~167K UAE VIPs, 202604)       │
+│                                                                                         │
+└───────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+┌─────────────────────────────────────────────────────────────────────────────────────────┐
+│                         ORCHESTRATION LAYER                                              │
+│                                                                                         │
+│         ┌─────────────────────────────────────────────────────────────────┐             │
+│         │     WSP Weekly Refresh Pipeline (Orchestrator)                   │             │
+│         │     Notebook ID: 4236214010662832                                │             │
+│         │     Job ID: 580042590074244                                      │             │
+│         │     Schedule: Every Monday 6:00 AM GST                           │             │
+│         └───────────────────┬─────────────────────────────────────────────┘             │
+│                             │                                                           │
+│              ┌──────────────┼────────────────────────────────────┐                      │
+│              │              │                                    │                      │
+│              ▼              ▼                                    ▼                      │
+│   ┌──────────────────┐  ┌───────────────────────┐  ┌──────────────────────────┐        │
+│   │  TRAINING        │  │  SCORING              │  │  CATEGORY ANALYSIS       │        │
+│   │  (2 Month)       │  │  (Weekly)             │  │  (Weekly)                │        │
+│   │                  │  │                       │  │                          │        │
+│   │  Full Pipeline   │  │  Inference Only       │  │  Category Drop           │        │
+│   │  Steps 1–5B     │  │  Load pkl → Score     │  │  Analysis UAE            │        │
+│   │  Retrain Cox PH  │  │  Fresh 9-mo data     │  │  Early vs Recent         │        │
+│   │  Save versioned  │  │  Apply scaler        │  │  Campaign mapping        │        │
+│   │  pkl artifacts   │  │  Predict hazard      │  │                          │        │
+│   │                  │  │  KMeans cluster       │  │  Notebook ID:            │        │
+│   │  Notebook ID:    │  │  Write Delta         │  │  664012920919615         │        │
+│   │  664012920919302 │  │                       │  │                          │        │
+│   │                  │  │  Notebook ID:         │  │                          │        │
+│   │  Triggers when:  │  │  4236214010662833    │  │                          │        │
+│   │  model > 30 days │  │                       │  │                          │        │
+│   └──────────────────┘  └───────────────────────┘  └──────────────────────────┘        │
+│                                                                                         │
+└───────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+┌─────────────────────────────────────────────────────────────────────────────────────────┐
+│                         MODEL ARTIFACT STORE                                             │
+├─────────────────────────────────────────────────────────────────────────────────────────┤
+│  /Workspace/Users/812130@lulumea.com/Hackathon - Wallet Share Protection/models/        │
+│                                                                                         │
+│  cox_ph_model_YYYYMMDD.pkl ─────── Versioned CoxPHFitter object                        │
+│  scaler_YYYYMMDD.pkl ───────────── Versioned StandardScaler                            │
+│  model_features_YYYYMMDD.pkl ───── Ordered feature column list                         │
+│  model_metadata_YYYYMMDD.pkl ───── {version, c_index, features, training_date}         │
+│  *_latest.pkl ──────────────────── Symlink-style copies (always current)               │
+│                                                                                         │
+└───────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+┌─────────────────────────────────────────────────────────────────────────────────────────┐
+│                         OUTPUT TABLES (dev.analytics)                                    │
+├─────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                         │
+│  pp_wallet_share_protection_scores_uae   (166,629 rows — main scoring output)           │
+│     38 columns: customer profile + risk scores + behavioral features                    │
+│                                                                                         │
+│  pp_category_drop_analysis_uae           (72 rows — one per category)                   │
+│     Category-level: customers impacted, spend at risk, campaign recommendations         │
+│                                                                                         │
+│  pp_customer_category_drops_uae          (162,149 rows — per-customer detail)           │
+│     Customer × dropped categories: which categories each customer abandoned             │
+│                                                                                         │
+└───────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                        │
+              ┌─────────────────────────┬┴────────────────────────┐
+              ▼                         ▼                         ▼
+┌──────────────────────┐  ┌──────────────────────┐  ┌──────────────────────────┐
+│   LAKEVIEW           │  │   GENIE SPACE        │  │   STREAMLIT APP          │
+│   DASHBOARD          │  │                      │  │                          │
+│                      │  │   Natural language   │  │   Interactive CRM tool   │
+│   Executive-level    │  │   analytics on all   │  │   Filter, explore,       │
+│   risk visibility    │  │   3 output tables    │  │   export audiences       │
+│                      │  │                      │  │                          │
+│   ID: 01f15f34...    │  │   ID: 01f15f25...    │  │   wallet-share-          │
+│                      │  │                      │  │   protection-uae         │
+└──────────────────────┘  └──────────────────────┘  └──────────────────────────┘
+              │                         │                         │
+              └─────────────────────────┴─────────────────────────┘
+                                        │
+                                        ▼
+                        ┌──────────────────────────────┐
+                        │     CRM CAMPAIGN SYSTEM      │
+                        │     Audience targeting       │
+                        │     Category-level offers    │
+                        │     Region-specific comms    │
+                        └──────────────────────────────┘
+```
+
+### 2.2 Train vs Score Split Architecture
+
+The system uses a **Train/Score separation** for efficiency and reliability:
+
+| Aspect | Training Pipeline | Scoring Pipeline |
+|--------|-------------------|------------------|
+| **Frequency** | Monthly (or when model > 30 days) | Weekly (every Monday) |
+| **Duration** | ~20 minutes | ~5 minutes |
+| **What it does** | Full end-to-end: extract → features → fit Cox PH → save pkl | Load saved pkl → fresh data → transform → predict → write |
+| **Model artifacts** | Produces versioned pkl files | Consumes latest pkl files |
+| **Scaler behavior** | `fit_transform()` | `transform()` only |
+| **Event labeling** | Yes (needed for training) | No (inference only) |
+| **Smart trigger** | Orchestrator checks model age | Runs every week regardless |
+
+### 2.3 Orchestrator Decision Flow
+
+```
+Start (Monday 6:00 AM GST)
+    │
+    ▼
+┌─────────────────────────┐
+│ Check model_metadata_   │
+│ latest.pkl age          │
+└────────────┬────────────┘
+             │
+        ┌────┴─────────┐
+        │              │
+  Model > 30 days   Model ≤ 30 days
+  or missing        (fresh)
+        │              │
+        ▼              │
+┌────────────────┐     │
+│ Run TRAINING   │     │
+│ Pipeline       │     │
+│ (saves new pkl)│     │
+│ (writes scores)│     │
+└───────┬────────┘     │
+        │              ▼
+        │       ┌──────────────────┐
+        │       │ Run SCORING      │
+        │       │ (inference only) │
+        │       │ (writes scores)  │
+        │       └────────┬─────────┘
+        │                │
+        └──────┬─────────┘
+               ▼
+┌──────────────────────────────┐
+│ Run CATEGORY DROP ANALYSIS   │
+│ (reads scores → writes       │
+│  category + customer drops)  │
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│ VALIDATION                   │
+│ Confirm all 3 tables fresh   │
+│ Log model version & C-index  │
+└──────────────────────────────┘
+```
+
+---
+
+## 3. Source Data Tables
+
+| Table | Purpose | Key Columns | Volume |
+|-------|---------|-------------|--------|
+| `gold.transaction.uae_pos_transactions` | POS line-item transactions | customer_id, transaction_date, product_id, store_id, net_amount | ~413M rows (9 months) |
+| `gold.material.material_master` | Product → Category/Department hierarchy | product_id, category_id, category_name, department_class_name | Full product catalog |
+| `gold.store.store_master` | Store → Region mapping | store_id, region_name | All UAE stores |
+| `dev.sandbox.RO_Hack_UAE_customer_attributes` | Customer CRM attributes | customer_id, lhr_date, core_segment, nationality, recency, maturity, sale_decile | VIP loyalty customers |
+| `analytics.segment.customer_segments` | Authoritative VIP universe | customer_id, month_year, country, segment | ~167K UAE VIPs (202604) |
+
+**Critical Data Notes:**
+- `business_date` in UAE POS is **STRING** type — always use `transaction_date` (DATE type) for filtering
+- `lhr_date` (not `lhrdate`) is the loyalty enrollment date field
+- `visit_probability_30` is NULL for all VIP rows — auto-dropped from model
+- Customer grain: `customer_id` (STRING in output, BIGINT in source) — no `customer_key` used
+- Department class filter: **SUPER MARKET** only (excludes hypermarket, fashion, electronics)
+- Region logic: mode of store regions from last 90 days, tie-break by higher spend then alphabetical
+
+---
+
+## 4. ML Pipeline — Detailed Steps
+
+### Step 1: Data Extraction & VIP Filtering
+- Loads **9 months** of rolling transaction data (6 months features + 3 months event observation)
+- Filters: non-null customer_id, positive net amount, SUPER MARKET department class
+- Joins VIP segment universe (`month_year=202604`, `country='uae'`, `segment='VIP'`)
+- Joins customer attributes table (requires non-null `lhr_date`)
+- Joins store master for region mapping
+- **Result: ~60M supermarket transactions for ~167K VIP customers**
+
+### Step 2: Monthly Category Breadth Computation
+Aggregates raw transactions into a **customer × month** panel:
+
+| Metric | Definition |
+|--------|------------|
+| `breadth_score` | COUNT(DISTINCT category_id) within SUPER MARKET |
+| `total_spend` | SUM(net_amount) for the month |
+| `visit_count` | COUNT(DISTINCT transaction_id) |
+| `top_category_id/name` | Most frequently purchased category that month |
+| `region_name` | Primary region (mode of last 90 days) |
+
+### Step 3: Survival Event Labeling (Training Only)
+Creates the binary target for the Cox model:
+
+- **Event (1):** 3 consecutive months of strictly declining category breadth
+- **Censored (0):** No sustained decline observed
+- **event_time:** Months before event (or end of window if censored)
+- Missing months forward-filled then treated as 0
+
+### Step 4: Feature Engineering (20+ Features)
+
+#### Core Trajectory Features (16)
+| Feature | Description |
+|---------|-------------|
+| `breadth_slope` | OLS linear slope of breadth |
+| `breadth_peak` | Maximum breadth observed |
+| `breadth_current` | Most recent month breadth |
+| `breadth_drop_pct` | (peak − current) / peak × 100 |
+| `breadth_volatility` | Std dev of monthly breadth |
+| `months_since_peak` | Months since highest breadth |
+| `breadth_prev_3m_avg` | Prior 3-month breadth average |
+| `breadth_recent_3m_avg` | Recent 3-month breadth average |
+| `breadth_recent_vs_prev_3m_ratio` | Recent / Prior ratio |
+| `spend_slope` | OLS spend trend |
+| `spend_recent_vs_prev_3m_ratio` | Recent / Prior spend ratio |
+| `avg_monthly_spend` | Mean monthly spend |
+| `atv` | Average transaction value |
+| `active_month_ratio` | Fraction of active months |
+| `top_category_spend_share` | Category concentration |
+| `weekend_txn_share` | Weekend transaction share |
+
+#### Momentum Features (4 — most predictive, v3)
+| Feature | Description |
+|---------|-------------|
+| `consecutive_decline_months` | Longest breadth decline streak |
+| `last_month_breadth_change` | Most recent month-over-month delta |
+| `breadth_acceleration` | Second derivative (decline acceleration) |
+| `pct_months_declining` | Proportion of declining months |
+
+#### Customer Profile Enrichment (from CRM)
+`loyalty_tenure_months`, `is_happiness_member`, `recency`, `maturity`, `sale_decile`, `decrease_cohort`, `core_segment`, `nationality`
+
+### Step 5: Cox Proportional Hazards Model
+
+**Why Cox PH?**
+
+| Alternative | Limitation |
+|-------------|----------|
+| Logistic Regression | No censoring; binary only |
+| Random Forest | Black box; no time-to-event |
+| XGBoost | No natural censoring handling |
+| **Cox PH (chosen)** | Censoring + continuous hazard + interpretable + time-to-event |
+
+**Configuration:** `lifelines.CoxPHFitter`, penalizer=0.2, StandardScaler, 7 noise features dropped (p>0.3)
+
+**Performance: C-index = 0.895** — ranks 89.5% of customer pairs correctly by risk.
+
+### Step 5B: Model Persistence
+Versioned pickle files saved after training:
+- `cox_ph_model_YYYYMMDD.pkl` + `*_latest.pkl`
+- `scaler_YYYYMMDD.pkl` + `*_latest.pkl`
+- `model_features_YYYYMMDD.pkl` + `*_latest.pkl`
+- `model_metadata_YYYYMMDD.pkl` + `*_latest.pkl`
+
+### Step 6: Hazard Scoring & Risk Tiering
+
+**From latest run (2026-06-04):**
+
+| Tier | Threshold | Count | % of Total | Avg Score |
+|------|-----------|-------|------------|----------|
+| High Risk | Score ≥ 70 | 33,459 | 20.1% | 80.83 |
+| Medium Risk | 40 ≤ Score < 70 | 50,044 | 30.0% | 60.99 |
+| Low Risk | Score < 40 | 83,126 | 49.9% | 36.63 |
+
+### Step 7: Behavioral Clustering (KMeans k=4)
+
+**Segment Distribution (latest run):**
+
+| Segment | Count | % | Avg Score | Description |
+|---------|-------|---|-----------|-------------|
+| **Sudden Dropper** | 55,364 | 33% | 67.5 | Sharp recent breadth collapse |
+| **Stable Multi-Category** | 59,152 | 36% | 42.9 | Consistently broad shopper |
+| **Gradual Consolidator** | 47,322 | 28% | 47.9 | Slow steady reduction |
+| **Recovering** | 4,791 | 3% | 54.8 | Was declining, now stabilizing |
+
+### Step 8: Delta Table Output
+Writes to `dev.analytics.pp_wallet_share_protection_scores_uae` using CREATE OR REPLACE.
+
+### Step 9: CRM Audience Export SQL
+Targetable audiences by risk tier × segment × region for campaign integration.
+
+---
+
+## 5. Output Table Schema
+
+**Main Scores Table:** `dev.analytics.pp_wallet_share_protection_scores_uae` (38 columns)
+
+| Column | Type | Description |
+|--------|------|-------------|
+| customer_id | string | Unique customer identifier |
+| region_name | string | Primary region (ABU DHABI, DUBAI, SHARJAH, AL AIN, RAK) |
+| loyalty_tenure_months | bigint | Months in loyalty program |
+| is_happiness_member | bigint | Happiness loyalty tier flag |
+| breadth_current | double | Current month category breadth |
+| breadth_peak | double | Historical peak breadth |
+| breadth_drop_pct | double | % drop from peak |
+| breadth_slope | double | OLS trend direction |
+| breadth_volatility | double | Monthly breadth std dev |
+| months_since_peak | double | Months since highest breadth |
+| active_month_ratio | double | Fraction of active months |
+| breadth_prev_3m_avg | double | Prior 3-month breadth avg |
+| breadth_recent_3m_avg | double | Recent 3-month breadth avg |
+| breadth_recent_vs_prev_3m_ratio | double | Breadth ratio |
+| spend_prev_3m_avg | double | Prior 3-month spend avg |
+| spend_recent_3m_avg | double | Recent 3-month spend avg |
+| spend_recent_vs_prev_3m_ratio | double | Spend ratio |
+| weekend_txn_share | double | Weekend proportion |
+| top_category_spend_share | double | Category concentration |
+| avg_monthly_spend | double | Mean monthly spend |
+| spend_slope | double | Spend OLS trend |
+| atv | double | Average transaction value |
+| core_segment | string | CRM core segment |
+| crm_segment | string | CRM segment label |
+| maturity_band | string | Customer maturity band |
+| recency_band | string | Recency band |
+| nationality | string | Customer nationality |
+| recency | double | Recency score |
+| maturity | double | Maturity score |
+| visit_probability_30 | double | 30-day visit probability |
+| decrease_cohort | bigint | CRM decrease flag |
+| sale_decile | bigint | Spend decile (1–10) |
+| hazard_score | double | Risk score [0–100] |
+| risk_tier | string | High / Medium / Low Risk |
+| segment | string | Behavioral segment |
+| event_flag | bigint | Survival event indicator |
+| event_time | bigint | Months to event/censoring |
+| scoring_date | date | Date of scoring run |
+
+**Category Drop Analysis:** `dev.analytics.pp_category_drop_analysis_uae` (72 rows)
+
+| Column | Type | Description |
+|--------|------|-------------|
+| category_name | string | Supermarket category |
+| customers_impacted | bigint | Customers who dropped/declined |
+| high_risk_customers | bigint | High-risk affected |
+| monthly_spend_at_risk | double | AED spend being lost |
+| spend_recovery_opportunity | double | Recoverable AED |
+| sudden_dropper_pct | double | % Sudden Droppers |
+| campaign_type | string | Recommended campaign type |
+| campaign_offer | string | Suggested offer text |
+| analysis_date | string | Analysis date |
+
+**Customer Drops:** `dev.analytics.pp_customer_category_drops_uae` (162,149 rows)
+
+---
+
+## 6. Key Analytical Insights
+
+### 6.1 Risk Distribution by Region
+
+| Region | Total VIPs | High Risk | High Risk % | Avg Score |
+|--------|-----------|-----------|-------------|----------|
+| ABU DHABI | 61,853 | 13,031 | 21.1% | 52.8 |
+| DUBAI | 57,398 | 11,011 | 19.2% | 52.5 |
+| SHARJAH | 23,113 | 4,768 | 20.6% | 54.6 |
+| AL AIN | 22,520 | 4,556 | 20.2% | 53.5 |
+| RAK | 486 | 93 | 19.1% | 54.2 |
+
+**Insight:** Risk is uniformly distributed (~20%) across all regions — this is a systemic behavioral shift, not geographically concentrated. Sharjah shows marginally higher average score (54.6).
+
+### 6.2 Risk × Segment Cross-Tabulation
+
+| Risk Tier | Sudden Dropper | Stable Multi-Cat | Gradual Consolidator | Recovering |
+|-----------|---------------|------------------|---------------------|------------|
+| **High Risk** | **22,973 (69%)** | 5,257 (16%) | 4,193 (13%) | 1,036 (3%) |
+| **Medium Risk** | 21,577 (43%) | 13,905 (28%) | 13,103 (26%) | 1,459 (3%) |
+| **Low Risk** | 10,814 (13%) | 39,990 (48%) | 30,026 (36%) | 2,296 (3%) |
+
+**Insight:** High Risk tier is dominated by Sudden Droppers (69%) — customers with sharp, recent breadth collapses requiring urgent intervention. Low Risk is mostly Stable Multi-Category (48%) and Gradual Consolidators (36%).
+
+### 6.3 Top Categories Losing Customers
+
+| Category | Customers Impacted | High Risk | Spend at Risk (AED/mo) | Campaign Type |
+|----------|--------------------|-----------|------------------------|---------------|
+| HOME BAKING | 70,412 | 19,206 | 2,856,250 | Category Win-Back |
+| PULSES & SPICES & HERBS | 58,997 | 16,573 | 1,521,336 | Category Win-Back |
+| BISCUITS & CAKES | 58,975 | 16,154 | 1,827,908 | Category Win-Back |
+| CRISPS, SNACKS & DRIED FRUITS | 58,548 | 15,699 | 1,800,895 | Impulse Offer |
+| LONG LIFE DAIRY | 58,211 | 16,165 | 3,458,244 | Loyalty Bonus |
+| JUICE & DRINKS (LONG LIFE) | 57,254 | 15,668 | 1,613,167 | Category Win-Back |
+| PASTA & NOODLE | 54,631 | 15,679 | 1,285,499 | Category Win-Back |
+| CHEESE & MARGARINES | 54,576 | 15,292 | 2,995,214 | Category Win-Back |
+| HOUSEHOLD CLEANING | 49,893 | 14,004 | 2,426,632 | Bulk Buy Incentive |
+
+**Insight:** Pantry staples (baking, spices, pasta) and dairy dominate the drops — high-frequency categories with low switching cost. Total **spend recovery opportunity exceeds AED 73M/month** across all 72 categories.
+
+### 6.4 Model Predictive Power — The `consecutive_decline_months` Signal
+
+| Consecutive Decline Months | Event Rate |
+|---------------------------|------------|
+| 0 | 5% |
+| 1 | ~15% |
+| 2 | ~45% |
+| 3 | 71% |
+| 4+ | 100% |
+
+**Insight:** At 3 consecutive declining months, wallet-share erosion probability jumps to 71%. This is the critical CRM intervention threshold.
+
+### 6.5 Why Breadth Erosion Precedes Spend Erosion
+
+```
+  Customer Disengagement Timeline:
+  
+  Month 0–2:   Breadth shrinks (15 → 8 categories)
+               Spend may stay flat (consolidation effect)
+               Traditional RFM: NO SIGNAL
+  
+  Month 3–5:   Breadth continues falling (8 → 3 categories)
+               Spend starts declining
+               ▶ WSP MODEL DETECTS RISK HERE
+  
+  Month 6+:    Full disengagement (0–1 categories)
+               Spend drops dramatically
+               Traditional models trigger — TOO LATE
+               
+  ─────────────────────────────────────────────────────
+  WSP advantage: 2–3 months earlier detection window
+```
+
+---
+
+## 7. Presentation Layer
+
+### 7.1 Lakeview Dashboard
+- **ID:** `01f15f3434c515fbb7549ebf35b5df7a`
+- Executive risk visibility: tier distribution, regional breakdown, segment composition, category heatmap
+- Data source: `dev.analytics.pp_wallet_share_protection_scores_uae`
+- Uses `region_name` (not city) for geography
+
+### 7.2 Genie Space
+- **ID:** `01f15f25837b178ba07bb37eef4d71e4`
+- Natural language analytics on all 3 output tables
+- Example: "How many high risk customers in Abu Dhabi?" / "Top dropped categories for Sudden Droppers"
+
+### 7.3 Streamlit App
+- **Name:** wallet-share-protection-uae
+- **URL:** https://wallet-share-protection-uae-5208046361816449.9.azure.databricksapps.com
+- Interactive CRM tool: filter by tier/segment/region, explore customer detail, export CSV
+- SQL Warehouse: `30b9db4184444d6c` | Port: `$DATABRICKS_APP_PORT` | Auth: workspace SSO
+
+---
+
+## 8. Technology Stack
+
+| Component | Technology | Purpose |
+|-----------|------------|----------|
+| Compute | Databricks Serverless | Zero-management execution |
+| Processing | PySpark (distributed) | Feature engineering at 413M-row scale |
+| ML Model | lifelines CoxPHFitter | Survival analysis with censoring |
+| Clustering | scikit-learn KMeans (k=4) | Behavioral segmentation |
+| Scaling | scikit-learn StandardScaler | Feature normalization |
+| Storage | Delta Lake (UC managed) | ACID, time travel, schema enforcement |
+| Persistence | Pickle (versioned) | Model artifact storage |
+| Orchestration | dbutils.notebook.run() | Multi-notebook coordination |
+| Scheduling | Databricks Jobs | Weekly cron execution |
+| Dashboard | Databricks Lakeview | Executive reporting |
+| NL Interface | Databricks Genie Space | Self-service analytics |
+| App | Streamlit on Databricks Apps | CRM operations |
+| Cloud | Microsoft Azure | Infrastructure |
+
+---
+
+## 9. Operating Model & Refresh
+
+**Schedule:** Weekly — Monday 6:00 AM GST (Asia/Dubai)
+**Job ID:** 580042590074244
+
+| Notebook | ID | Role | Cadence |
+|----------|----|------|---------|
+| Wallet Share Protection UAE Pipeline | 664012920919302 | Full training (Steps 1–5B) | Monthly (auto) |
+| WSP Weekly Scoring (Inference Only) | 4236214010662833 | Inference + cluster + write | Weekly |
+| Category Drop Analysis UAE | 664012920919615 | Category insights + campaigns | Weekly |
+| WSP Weekly Refresh Pipeline | 4236214010662832 | Smart orchestrator | Weekly (entry point) |
+
+**Model freshness:** Auto-retrain if model > 30 days old. Timeout: 40 min per notebook.
+**VIP Universe:** `month_year=202604`. Update to `202605` when available.
+
+---
+
+## 10. Campaign Integration
+
+| Campaign Type | Categories | Offer Template |
+|---------------|-----------|----------------|
+| **Category Win-Back** | Baking, Pasta, Juice, Cheese, Spices | "10% off next purchase in this category" |
+| **Impulse Offer** | Crisps, Snacks, Dried Fruits | "Your favourite snacks — exclusive app deal" |
+| **Loyalty Bonus** | Long Life Dairy, Fresh Produce | "Buy 3, get 1 free" |
+| **Bulk Buy Incentive** | Household Cleaning, Laundry | "Stock up — free delivery on household" |
+
+**Audience Priority:**
+1. High Risk + Sudden Dropper + category dropped → Urgent (7-day window)
+2. High Risk + Gradual Consolidator + category declining → Standard (14-day window)
+3. Medium Risk + multiple drops → Proactive (30-day window)
+
+---
+
+## 11. Key Design Decisions
+
+| Decision | Rationale |
+|----------|----------|
+| Breadth over spend as signal | Erosion precedes spend drop by 2–3 months |
+| Cox PH model | Censoring + continuous hazard + interpretable |
+| 3-month consecutive decline | Filters holiday/travel noise; confirms sustained shift |
+| SUPER MARKET only | High-frequency grocery behavior; excludes seasonal retail |
+| Category (not department) level | 71 categories vs ~10 departments — finer granularity |
+| Momentum features (v3) | `consecutive_decline_months` alone → 71% event rate at 3+ |
+| KMeans k=4 | Maps to 4 distinct CRM playbooks |
+| Train/Score split | Weekly freshness without weekly retraining (5 min vs 20 min) |
+| Versioned pkl artifacts | Audit trail + rollback + age tracking |
+| Category Drop Analysis | Translates scores into per-category campaign actions |
+
+---
+
+## 12. Naming Convention
+
+All hackathon tables: `pp_` prefix | Catalog: `dev` | Schema: `analytics`
+
+| Table | Rows |
+|-------|------|
+| `pp_wallet_share_protection_scores_uae` | 166,629 |
+| `pp_category_drop_analysis_uae` | 72 |
+| `pp_customer_category_drops_uae` | 162,149 |
+
+---
+
+## 13. Future Enhancements
+
+| Enhancement | Priority |
+|-------------|----------|
+| Update VIP universe to 202605 | High |
+| A/B test framework for WSP campaigns | High |
+| Multi-market expansion (Oman, Bahrain, Kuwait) | Medium |
+| MLflow model registry for governance | Medium |
+| Deep learning challenger (LSTM on sequences) | Medium |
+| Real-time scoring via Structured Streaming | Low |
+| Adaptive risk tier thresholds | Low |
+
+---
+
+## 14. Asset Directory
+
+| Asset | Type | ID |
+|-------|------|----|
+| Training Pipeline | Notebook | 664012920919302 |
+| Scoring Pipeline | Notebook | 4236214010662833 |
+| Category Drop Analysis | Notebook | 664012920919615 |
+| Orchestrator | Notebook | 4236214010662832 |
+| This Documentation | Notebook | 4236214010662830 |
+| Scheduled Job | Job | 580042590074244 |
+| Lakeview Dashboard | Dashboard | 01f15f3434c515fbb7549ebf35b5df7a |
+| Genie Space | Genie | 01f15f25837b178ba07bb37eef4d71e4 |
+| Streamlit App | App | wallet-share-protection-uae |
+| Model Artifacts | Directory | /Workspace/.../Hackathon - Wallet Share Protection/models/ |
+
+---
+
+## 15. Contact & Ownership
+
+**Scope:** UAE market only
+**Team:** Hackathon — Wallet Share Protection
+**Last scoring run:** 2026-06-04
+**Model version:** 20260603
+**Model C-index:** 0.895
